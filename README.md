@@ -138,6 +138,104 @@ The before/after gap comes from one change: the request path went from ~11 synch
 
 Reproduce: `bash bench/run.sh memory` and `bash bench/run.sh` ([`bench/run.sh`](bench/run.sh)).
 
+## Como o gateway saiu de 7 req/s para 15 mil req/s
+
+Meu primeiro post de engenharia de muitos. O ai-gateway é um gateway OpenAI-compatible em Go que eu construí: auth multi-tenant, budget de tokens por tenant, retry e fallback entre providers, trilha de auditoria por request. Um dia eu medi o throughput dele e o número foi 7 req/s. O fix tirou 11 round trips síncronos do caminho do request. Depois disso: 18 req/s no LocalStack e 15 mil em memória. Mas o número mais interessante não é o 15 mil — é o que o 7 estava medindo.
+
+### Regras antes de velocidade
+
+Antes de mexer em qualquer coisa, as regras que já estavam no código e que o fix não podia quebrar:
+
+1. **Budget é reservado antes da chamada, nunca check-then-act.** Um único `UpdateItem` com condição atômica. Se a reserva não é atômica, dois requests estouram o budget juntos.
+2. **A trilha de auditoria nunca bloqueia um request.** Trace e publish de uso podem atrasar, podem até ser descartados sob pressão — nunca podem travar o cliente. Essa regra é o que o fix implementa, não o que ele abre exceção.
+3. **Nada de esconder falha.** Sem retry que mascare erro, sem timeout que suma com request, sem pular checagem. O benchmark mede o que o gateway faz, não o que ele finge que faz.
+4. **O caminho de controle é determinístico.** Nenhum LLM decide roteamento, limite ou budget. Isso não tem a ver com velocidade, mas é o motivo de o gateway existir.
+
+Se o fix quebrasse qualquer uma dessas, o número novo não valia nada.
+
+### O sintoma
+
+O gateway estava em produção local, atrás do LocalStack, e o throughput travava em ~7 req/s. Não 7 com pico e vale — 7 cravado, de concorrência 10 até 100, com backend respondendo em 0 ms ou em 200 ms. Igual.
+
+Quando o throughput não mexe nem com concorrência nem com velocidade do backend, o gargalo não é o seu código nem o backend. É um recurso compartilhado e serializado no caminho. A pergunta era qual.
+
+### Como eu medi
+
+Para medir o gateway e não o modelo, eu troquei o Ollama por um stub: um servidorzinho em Go que responde `/api/chat` com latência artificial configurável (0 ms ou 200 ms). Carga com `hey`. Body fixo, janela de 30 s, janela de 20 s só no cenário com Ollama real porque ele é lento e CPU-bound.
+
+Os cenários: A (stub 0 ms, sem stream), B (stub 200 ms), C (streaming), D (Ollama real, `qwen2.5-coder:1.5b` em CPU) e E (chave errada, só para medir o caminho de rejeição de auth). Tudo reproduzível com `bash bench/run.sh` e `bash bench/run.sh memory`. O modo memória existe justamente para medir o gateway sem o emulador no caminho.
+
+A máquina do run original: i7-11800H, 8 cores / 16 threads, 15,7 GiB, Windows 11, LocalStack 3.8.1 com DynamoDB + SQS, e Grafana, Prometheus e Tempo rodando junto. Não era uma máquina limpa. Os números absolutos são dessa máquina — o que transfere é o comportamento.
+
+### Onde estava o teto
+
+Três achados fecharam o diagnóstico:
+
+**1. O throughput era plano.** ~7 req/s de concorrência 10 a 100, com backend de 0 ms ou 200 ms. Se o gargalo fosse o HTTP do gateway, o JSON ou o roteador, mais concorrência mexia no número. Se fosse o backend, um backend mais lento aparecia como latência maior sem travar o throughput desse jeito. Nenhum dos dois mexia. Travado igual é serialização num recurso compartilhado.
+
+**2. O caminho de auth-reject fazia 65 req/s — 9x mais.** Esse caminho faz um `GetItem` no DynamoDB e para. Ele pula a reserva de budget, a chamada ao backend, o settle, os writes de trace e o publish no SQS. Cada um desses passos é um round trip ao LocalStack. Cortar eles é o que compra os 9x.
+
+**3. O LocalStack sozinho comia 68% de CPU parado.** Medido com `docker stats` entre runs, num container com bem menos cores que o host. O emulador de DynamoDB dele é um processo único com SQLite por baixo, não um serviço distribuído. Cada request enfileirava atrás dele.
+
+A conta por request, antes do fix: 1 `GetItem` de auth, 1 `UpdateItem` de reserva de budget, 1 `PutItem` da linha do request, ~8 `PutItem` de eventos de trace, 1 `UpdateItem` de settle, 1 `SendMessage` no SQS. Onze idas e voltas síncronas a um emulador de processo único, por request, na frente do cliente. A 7 req/s, são 35+ operações no LocalStack por segundo — exatamente onde um emulador com SQLite numa máquina ocupada estaciona.
+
+A conclusão honesta do run original: **esse benchmark, do jeito que foi rodado, media o throughput do LocalStack, não o do gateway.** Para isolar o custo do gateway, era preciso trocar DynamoDB e SQS por fakes em memória — ou rodar contra AWS de verdade.
+
+### O fix (wave 2)
+
+Duas mudanças, no mesmo dia do benchmark:
+
+**Filas limitadas para trace e uso.** Os writes de trace e o publish de uso saíram do caminho do request e foram para filas limitadas com um worker cada. O trace usa `BatchWriteItem` com até 25 itens por chamada; o publish de uso mantém o timeout de 3 s por mensagem que já tinha. Fila cheia não trava request: descarta, conta e loga WARN (1x por segundo). No shutdown, as filas drenam. Um worker e uma fila FIFO preservam a ordem dos eventos por `request_id`. E tem métrica para as duas coisas: profundidade da fila e total descartado.
+
+**Modo memória.** `STORE_BACKEND=memory` troca os quatro stores por implementações em processo, carrega os tenants falsos de dev do YAML e não constrói nenhum cliente AWS. É o modo que mede o gateway — e só existe para dev e benchmark, com um WARN alto no boot.
+
+No caminho do request ficaram só 2 chamadas síncronas: auth (`GetItem`) e reserva/settle de budget (`UpdateItem`). As duas são correctness — não dá para adiar nem descartar. Todo o resto virou trabalho de background.
+
+O que o fix **não** fez: não trocou o LocalStack por AWS real, não mexeu no roteador, não mudou o protocolo com o backend. O teto do modo LocalStack continuou sendo o emulador — só subiu de ~7 para ~19 req/s, porque sobraram só as 2 chamadas que precisam ser síncronas.
+
+### Depois
+
+LocalStack, antes vs. depois, concorrência 50, stub 0 ms: **7,15 → 18,18 req/s, p50 6,92 s → 2,74 s.** Em concorrência 200, antes caía tudo (200/200 timeouts); depois, 21,34 req/s sem nenhuma falha. No geral, ~2,5x de throughput e ~2,5x menos p50 — e nada mais colapsa.
+
+Em memória, sem o emulador no caminho:
+
+| Cenário (concorrência 50) | Antes | Depois |
+|---|---|---|
+| Stub 0 ms, sem stream | não existia o modo | **15.153 req/s**, p50 2,6 ms, p99 11,5 ms |
+| Stub 200 ms, sem stream | não existia o modo | 248 req/s, p50 201 ms |
+| Streaming | não existia o modo | 7.509 req/s |
+| Auth reject (c=100) | não existia o modo | 62.739 req/s |
+
+O cenário B é o que fecha a questão: 50 requests concorrentes contra um backend de 200 ms têm teto teórico de 250 req/s, e o gateway entrega 248 com p50 de 201 ms. O custo próprio do gateway é ~1 ms por request. O limite passou a ser o backend.
+
+### Revalidação
+
+Em 2026-12-08 eu rodei o benchmark de novo, no código atual (HEAD `d57f5ea`), numa VM Linux pequena — 4 vCPUs visíveis, 1,5 CPU compartilhada, 7 GiB de RAM, gateway, stub e gerador de carga dividindo a mesma máquina. O modo memória rodou; o modo LocalStack não, porque não tem Docker nessa VM.
+
+O que se manteve: com backend de 200 ms, o gateway entregou **246,9 de 250 req/s possíveis (98,8%)** em concorrência 50 e **985,7 de 1.000 (98,6%)** em concorrência 200. O custo próprio do gateway continua ~2 ms. O comportamento é o mesmo do run de 20/09.
+
+O que não se reproduziu: o número absoluto de 15.153 req/s. Nessa VM o cenário A em concorrência 50 deu ~4.800 req/s — e o re-run isolado, após cooldown, deu 4.637, então não é artefato da sequência. O p50 continua em milissegundos de um dígito, mas a cauda (p90/p99) estoura a partir de concorrência 10. Isso é contenção de CPU compartilhada, não latência do gateway. O número absoluto muda com a máquina; o teto continua sendo o backend.
+
+O modo LocalStack (7,15 → 18,18) segue valendo como medido em 20/09, com data e hardware declarados, até alguém rodar `bash bench/run.sh` numa máquina com Docker.
+
+### O que eu não medi
+
+- **AWS real.** O DynamoDB real é uma ordem de magnitude mais rápido que o emulador. O teto de ~19 req/s do modo LocalStack não diz nada sobre produção — diz sobre o emulador.
+- **Backend real de LLM.** O stub responde em 0 ms ou 200 ms fixos. Um modelo hospedado tem latência variável e streaming real; o cenário D com Ollama em CPU (0,49–2,03 req/s) mostra o modelo como teto, não o gateway.
+- **Múltiplas instâncias.** Tudo aqui é instância única, sem load balancer. O comportamento das filas com mais de uma réplica — e o que acontece quando a fila enche sob carga real — não foi medido.
+
+### Reproduza
+
+```bash
+git clone https://github.com/Mouraovicente/ai-gateway.git
+cd ai-gateway
+go install github.com/rakyll/hey@latest
+bash bench/run.sh memory   # só o gateway, sem AWS
+bash bench/run.sh          # end-to-end, precisa de Docker + LocalStack
+```
+
+Os números completos, com comandos, datas e ambientes, estão no doc original do benchmark: [`docs/benchmarks/2026-09-20-local.md`](docs/benchmarks/2026-09-20-local.md).
+
 ## API
 
 | Endpoint | Auth | Purpose |
